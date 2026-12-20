@@ -171,8 +171,69 @@ if (cluster.isPrimary) {
 
 var localSESSION={};
 
+// --- PHP 5.6 CLI SHIM (GET/POST/COOKIE/SERVER/FILES + CWD) ---
 const PHP_ROOT = '/Users/Shared/THESERVER';
-const PHP_BIN = '/usr/bin/php'; // ganti ke path absolut dari `which php` bila perlu
+const PHP_BIN  = '/usr/bin/php'; // sesuaikan dengan hasil `which php`
+
+const PHP_BOOTSTRAP = `
+parse_str(getenv('QUERY_STRING') ?: '', $_GET);
+$raw = file_get_contents('php://input');
+$ct  = getenv('CONTENT_TYPE') ?: '';
+if (stripos($ct, 'application/x-www-form-urlencoded') !== false) {
+  parse_str($raw, $_POST);
+} elseif (preg_match('/boundary=(.*)$/i', $ct, $m)) {
+  $boundary = trim($m[1], '"');
+  $parts = explode('--' . $boundary, $raw);
+  foreach ($parts as $part) {
+    if ($part === '' || $part === '--' || $part === "--\\r\\n") continue;
+    $part = ltrim($part, "\\r\\n");
+    $split = explode("\\r\\n\\r\\n", $part, 2);
+    if (count($split) < 2) continue;
+    list($hdr, $val) = $split;
+    $val = preg_replace('/(\\r\\n)?--$/', '', $val);
+    $val = substr($val, -2) === "\\r\\n" ? substr($val, 0, -2) : $val;
+    if (preg_match('/name="([^"]+)"/', $hdr, $nm)) {
+      $field = $nm[1];
+      if (preg_match('/filename="([^"]*)"/', $hdr, $fm)) {
+        $tmp = tempnam(sys_get_temp_dir(), 'phpup_');
+        file_put_contents($tmp, $val);
+        $_FILES[$field] = array(
+          'name' => $fm[1],
+          'type' => preg_match('/Content-Type:\\s*([^\\r\\n]+)/i', $hdr, $tm) ? trim($tm[1]) : 'application/octet-stream',
+          'tmp_name' => $tmp,
+          'error' => UPLOAD_ERR_OK,
+          'size' => strlen($val),
+        );
+      } else {
+        $_POST[$field] = $val;
+      }
+    }
+  }
+}
+foreach (explode('; ', getenv('HTTP_COOKIE') ?: '') as $kv) {
+  if ($kv !== '' && strpos($kv, '=') !== false) {
+    list($k, $v) = explode('=', $kv, 2);
+    $_COOKIE[trim($k)] = urldecode($v);
+  }
+}
+$_SERVER = array_merge($_SERVER, array(
+  'REQUEST_METHOD'  => getenv('REQUEST_METHOD') ?: 'GET',
+  'QUERY_STRING'    => getenv('QUERY_STRING') ?: '',
+  'REQUEST_URI'     => getenv('REQUEST_URI') ?: '/',
+  'SCRIPT_FILENAME' => getenv('SCRIPT_FILENAME') ?: '',
+  'DOCUMENT_ROOT'   => getenv('DOCUMENT_ROOT') ?: '',
+  'CONTENT_TYPE'    => $ct,
+  'CONTENT_LENGTH'  => getenv('CONTENT_LENGTH') ?: '0',
+  'HTTP_COOKIE'     => getenv('HTTP_COOKIE') ?: '',
+  'REMOTE_ADDR'     => getenv('REMOTE_ADDR') ?: '127.0.0.1',
+));
+$_REQUEST = array_merge($_GET, $_POST, $_COOKIE);
+$cwd = getenv('PHP_CWD');
+if ($cwd && is_dir($cwd)) { @chdir($cwd); }
+`;
+
+const PHP_BOOTSTRAP_PATH = '/tmp/node_php56_bootstrap.php';
+try { fs.writeFileSync(PHP_BOOTSTRAP_PATH, PHP_BOOTSTRAP); } catch (e) {}
 
 app.all(/\.php(\?.*)?$/, (req, res, next) => {
   const rawUrl = req.originalUrl || req.url || '';
@@ -191,15 +252,28 @@ app.all(/\.php(\?.*)?$/, (req, res, next) => {
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
     const body = Buffer.concat(chunks);
-    const child = child_process.spawn(PHP_BIN, ['-d', 'display_errors=1', filePath], {
-      env: {
-        ...process.env,
-        REQUEST_METHOD: req.method,
-        QUERY_STRING: queryString,
-        CONTENT_TYPE: req.headers['content-type'] || '',
-        CONTENT_LENGTH: String(body.length),
-      },
-    });
+    const reqCwd = req.headers['x-cwd'] || path.dirname(filePath);
+    const child = child_process.spawn(
+      PHP_BIN,
+      ['-d', 'display_errors=1', '-d', `auto_prepend_file=${PHP_BOOTSTRAP_PATH}`, filePath],
+      {
+        cwd: fs.existsSync(reqCwd) ? reqCwd : path.dirname(filePath),
+        env: {
+          ...process.env,
+          PATH: '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:' + (process.env.PATH || ''),
+          REQUEST_METHOD: req.method,
+          QUERY_STRING: queryString,
+          REQUEST_URI: rawUrl,
+          SCRIPT_FILENAME: filePath,
+          DOCUMENT_ROOT: PHP_ROOT,
+          CONTENT_TYPE: req.headers['content-type'] || '',
+          CONTENT_LENGTH: String(body.length),
+          HTTP_COOKIE: req.headers['cookie'] || '',
+          REMOTE_ADDR: (req.ip || req.socket.remoteAddress || '').replace(/^::ffff:/, ''),
+          PHP_CWD: String(reqCwd),
+        },
+      }
+    );
 
     const out = [];
     const errOut = [];
@@ -211,7 +285,7 @@ app.all(/\.php(\?.*)?$/, (req, res, next) => {
         child.kill('SIGKILL');
         res.status(504).send('PHP timeout');
       }
-    }, 10000);
+    }, 30000);
 
     child.stdout.on('data', (d) => out.push(d));
     child.stderr.on('data', (d) => errOut.push(d));
@@ -237,31 +311,8 @@ app.all(/\.php(\?.*)?$/, (req, res, next) => {
     child.stdin.end();
   });
 });
-
- // init_data( );
-	process.on('message', (msg) =>{
-		if (msg.action)  {
-			switch (msg.action) {
-			case 'store':
-				localSESSION = msg.value;
-				break;
-		case 'METADATA':
-		     
-		       METADATA = msg.value;
-		       console.log("W META length: "+METADATA.length);
-		       break;
-		case 'respond':
-		     let now = Date.now();		       
-		      process.send({action:'isalive',
-		      		 session:process.pid,
-		      		 ts : now
-		      		 });
-		      break;
-		       default :
-		       break;
-			}
-		}
-
+// --- END PHP 5.6 CLI SHIM ---
+	
 		// console.log("worker message = localSESSION "+JSON.stringify(localSESSION).length ); 
 	});  
   
